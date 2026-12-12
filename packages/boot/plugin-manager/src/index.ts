@@ -129,10 +129,46 @@ class InstallCancelledError extends Error {
 /** One installation the manager owns until its call settles. */
 interface InstallControl {
   readonly abort: AbortController
-  /** `applying` once pnpm has exited and the bundle is being selected and loaded, which cannot be stopped. */
-  phase: 'installing' | 'applying'
+  /** `queued` while the installation waits to merge into the active batch, `applying` once pnpm has exited and the
+   * bundle is being selected and loaded, which cannot be stopped. */
+  phase: 'installing' | 'applying' | 'queued'
   /** The active install's result, shared with clients recovering a lost response. */
   result: Promise<ChangeResult | null>
+}
+
+/** What one installation's merged batch run settles for it; `error` is re-thrown by its operation so {@link change}
+ * folds it exactly as a solo installation would, and `changed` is set for a caller whose change() reads disk state
+ * after another item already wrote it. */
+interface InstallBatchOutcome {
+  application: ChangeResult['application']
+  target?: string
+  version?: string
+  bundle?: string
+  changed: boolean
+  /** The request's own failure; the batch keeps running for the other items. */
+  error?: unknown
+}
+
+/** One installation's part in a merged batch: its request, and the outcome its caller waits for. */
+interface InstallBatchItem {
+  readonly spec: string
+  readonly options: InstallBundleOptions | undefined
+  readonly control: InstallControl
+  readonly requestId: PluginInstallRequestId | undefined
+  readonly announce: (phase: PluginInstallProgress['phase'], attempt?: PluginInstallProgress['attempt']) => void
+  /** Whether this item joined a batch another item leads, so its change() must not read disk state for `changed`. */
+  queued: boolean
+  resolveOutcome: (outcome: InstallBatchOutcome) => void
+  rejectOutcome: (error: unknown) => void
+  outcome: Promise<InstallBatchOutcome>
+}
+
+/** Installations merged into one package-manager run: `joinable` until the run starts, `done` when it settles. */
+interface InstallBatch {
+  items: InstallBatchItem[]
+  joinable: boolean
+  done: Promise<void>
+  settle: () => void
 }
 
 /** A manifest field that is a string, when the manifest carries one. */
@@ -368,6 +404,8 @@ export class PluginManager extends TypertRemoteService {
   private readonly abort = new AbortController()
   /** Installations by request id, from their call until it settles. */
   private readonly installs = new Map<PluginInstallRequestId, InstallControl>()
+  /** The batch currently installing; undefined once its lead installation settles. */
+  private installBatchPromise: InstallBatch | undefined
   private readonly detail: BundleDetailOptions
   /**
    * Display metadata by module specifier and resolution base, for the runtime resolution in {@link metasResolution}.
@@ -1053,6 +1091,20 @@ export class PluginManager extends TypertRemoteService {
     const announce = (phase: PluginInstallProgress['phase'], attempt?: PluginInstallProgress['attempt']): void => {
       if (requestId !== undefined) this.ownerContext.emit('plugin-manager/install-state', { requestId, phase, ...attempt === undefined ? {} : { attempt } })
     }
+    // A request that joins an active batch settles from that batch's outcome instead of running its own
+    // package manager invocation; the checks it cannot share with the lead run happen before it queues.
+    const joined = this.joinInstall(spec, options, control, requestId)
+    if (joined !== undefined) {
+      control.result = joined
+      return joined
+    }
+    const lead: InstallBatchItem = {
+      spec, options, control, requestId, queued: false,
+      outcome: Promise.resolve({ application: 'applied', changed: true }),
+      resolveOutcome: () => {}, rejectOutcome: () => {}, announce,
+    }
+    const batch = this.createBatch(lead)
+    this.installBatchPromise = batch
     const result = this.change(async (result) => {
       if (spec.trim() === '' || spec.startsWith('-')) throw new ManagementFailure('invalid-spec')
       if (stopped()) throw new InstallCancelledError()
@@ -1069,6 +1121,7 @@ export class PluginManager extends TypertRemoteService {
       const files = await this.readRestoredFiles()
       let name: string
       let version: string | undefined
+      let queued: InstallBatchItem[] = []
       try {
         result.registries = []
         const parsed = parsedForRegistry(spec)
@@ -1105,6 +1158,9 @@ export class PluginManager extends TypertRemoteService {
         if (stopped()) throw new InstallCancelledError()
         // The last run is the result's; the registries asked stay listed whatever the outcome.
         const plan = registryPlan(options?.registry, await this.registries())
+        // Close the merge window: this run installs every spec queued with it, so later requests run solo.
+        batch.joinable = false
+        queued = [...batch.items.filter(item => item.queued)]
         let run: PackageResult | undefined
         let used: Registry = null
         for (const [index, registry] of plan.entries()) {
@@ -1115,7 +1171,7 @@ export class PluginManager extends TypertRemoteService {
           used = registry
           announce('installing', { registry, index: index + 1, total: plan.length })
           run = await this.runPnpm(
-            ['add', installSpec, ...options?.saveExact === true ? ['--save-exact'] : [], ...registryArguments(registry)],
+            ['add', installSpec, ...queued.map(item => item.spec), ...options?.saveExact === true ? ['--save-exact'] : [], ...registryArguments(registry)],
             control.abort.signal, requestId, options?.expected,
           )
           result.packageResult = run
@@ -1167,7 +1223,26 @@ export class PluginManager extends TypertRemoteService {
         for (const file of bundlePatchPaths(dir, manifest.dsh.bundle)) loadOverlayPatches('dsh', file)
         version = manifest.version
         this.installedFrom.set(name, used)
+        lead.resolveOutcome({
+          application: 'applied', changed: true, target: name, bundle: name,
+          ...version === undefined ? {} : { version },
+        })
+        // Every queued spec shares this run's manifest diff; a name the diff cannot decide keeps the caller's spec.
+        for (const item of queued) {
+          const itemInstalled = Object.keys(after).filter(n => before[n] !== after[n])
+          const itemName = specPackageName(item.spec, after, this.profile.dir)
+            ?? (itemInstalled.length === 1 ? itemInstalled[0] : undefined)
+          item.resolveOutcome(itemName === undefined
+            ? { application: 'applied', changed: true }
+            : {
+              application: 'applied', changed: true, target: itemName, bundle: itemName,
+              ...version === undefined ? {} : { version },
+            })
+          item.control.phase = 'applying'
+          item.announce('applying')
+        }
       } catch (error) {
+        for (const item of queued) item.rejectOutcome(error)
         // pnpm has exited by now, so the files it rewrote go back as they were.
         await this.restoreFiles(files)
         throw error
@@ -1188,7 +1263,61 @@ export class PluginManager extends TypertRemoteService {
       })
     }, { stage: 'install', target: spec, enabled: options?.enabled !== false }, 'install')
     control.result = result
-    return result.finally(() => { if (requestId !== undefined) this.installs.delete(requestId) })
+    return result.finally(() => {
+      if (requestId !== undefined) this.installs.delete(requestId)
+      // The batch's queued items wait on the lead's call, so it settles them only now.
+      batch.settle()
+      if (this.installBatchPromise === batch) this.installBatchPromise = undefined
+    })
+  }
+
+  /** Create the batch a lead installation runs inside; `done` settles when its call settles. */
+  private createBatch(lead: InstallBatchItem): InstallBatch {
+    let settle!: () => void
+    const done = new Promise<void>((resolve) => { settle = resolve })
+    return { items: [lead], joinable: true, done, settle }
+  }
+
+  /** Queue the installation into the active batch when the merge window is open; undefined runs solo. */
+  private joinInstall(
+    spec: string,
+    options: InstallBundleOptions | undefined,
+    control: InstallControl,
+    requestId: PluginInstallRequestId | undefined,
+  ): Promise<ChangeResult> | undefined {
+    if (options?.approvedBuilds !== undefined) return undefined
+    const batch = this.installBatchPromise
+    if (batch === undefined || !batch.joinable) return undefined
+    let resolveOutcome!: (outcome: InstallBatchOutcome) => void
+    let rejectOutcome!: (error: unknown) => void
+    const outcome = new Promise<InstallBatchOutcome>((resolve, reject) => { resolveOutcome = resolve; rejectOutcome = reject })
+    // The lead checks again under the profile lock before the package-manager run starts.
+    const item: InstallBatchItem = {
+      spec, options, control, requestId, queued: true, outcome,
+      resolveOutcome, rejectOutcome,
+      announce: (phase) => { if (requestId !== undefined) this.ownerContext.emit('plugin-manager/install-state', { requestId, phase }) },
+    }
+    batch.items.push(item)
+    control.phase = 'queued'
+    if (requestId !== undefined) {
+      this.ownerContext.emit('plugin-manager/install-state', { requestId, phase: 'queued', position: { index: batch.items.length, ahead: batch.items.length - 1 } })
+    }
+    // The queue's position is reported through the ready endpoint; the outcome stays pending until the lead settles.
+    const settled = batch.done.then(() => outcome.then(resolved => this.itemResult(item, resolved)))
+    return settled.finally(() => { if (requestId !== undefined) this.installs.delete(requestId) })
+  }
+
+  private itemResult(item: InstallBatchItem, outcome: InstallBatchOutcome): ChangeResult {
+    const error = outcome.error
+    if (error !== undefined) {
+      return { changed: false, application: 'failed', stage: 'install', target: item.spec, enabled: item.options?.enabled !== false, error: managementError(error) }
+    }
+    return {
+      stage: 'install', target: outcome.target ?? item.spec, enabled: item.options?.enabled !== false,
+      application: outcome.application, changed: outcome.changed,
+      ...outcome.version === undefined ? {} : { version: outcome.version },
+      ...outcome.bundle === undefined ? {} : { bundle: outcome.bundle },
+    }
   }
 
   /** Recover the result of an active installation without cancelling it.
@@ -1203,14 +1332,26 @@ export class PluginManager extends TypertRemoteService {
 
   /** Stop an installation this manager owns and wait until its files are back.
    * @param requestId The id the installation was started with.
-   * @returns `cancelled` once the Git check or pnpm exited and the files are restored, `too-late` once the bundle is being
-   * applied, `not-running` for any other id.
+   * @returns `cancelled` once the Git check or pnpm exited and the files are restored, once a still-queued installation
+   * left the batch, `too-late` once the bundle is being applied or the lead's run already holds its spec,
+   * `not-running` for any other id.
    */
   @Remote
   async cancelInstall(requestId: PluginInstallRequestId): Promise<PluginInstallCancellation> {
     const control = this.installs.get(requestId)
     if (control === undefined) return { status: 'not-running' }
     if (control.phase === 'applying') return { status: 'too-late' }
+    if (control.phase === 'queued') {
+      // A queued installation owns no package-manager run: dropping it from the batch settles it. Once the lead
+      // closed its merge window the queued specs already sit in its run, so cancelling is too late.
+      const batch = this.installBatchPromise
+      if (batch === undefined || !batch.joinable) return { status: 'too-late' }
+      const item = batch.items.find(candidate => candidate.control === control)
+      if (item === undefined) return { status: 'too-late' }
+      batch.items.splice(batch.items.indexOf(item), 1)
+      item.resolveOutcome({ application: 'cancelled', changed: false })
+      return { status: 'cancelled' }
+    }
     this.ownerContext.emit('plugin-manager/install-state', { requestId, phase: 'cancelling' })
     control.abort.abort()
     /* v8 ignore next -- change() folds every failure into its result; only a lock or disposal error rejects */

@@ -378,9 +378,15 @@ export interface PluginUpdateResult {
 /** The Host phase of one installation, before its install call settles; `installing` is announced once per registry asked. */
 export interface PluginInstallProgress {
   readonly requestId: PluginInstallRequestId
-  readonly phase: 'installing' | 'cancelling' | 'applying'
+  readonly phase: 'installing' | 'cancelling' | 'applying' | 'queued'
   /** With `installing`: the registry this attempt asks, its one-based position, and how many the installation may ask. */
   readonly attempt?: { readonly registry: Registry; readonly index: number; readonly total: number }
+  /**
+   * With `queued`: where the installation waits in the profile's install queue, one-based, and how many are queued ahead of it.
+   * A queued installation merges into the package manager run the active installation starts, so it waits
+   * for that run's pnpm invocation, then settles with its own result.
+   */
+  readonly position?: { readonly index: number; readonly ahead: number }
 }
 
 /** Cancellation is confirmed only after process exit and file restoration. */

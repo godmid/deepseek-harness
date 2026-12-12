@@ -1022,6 +1022,7 @@ const INSTALLED_TAB = 'installed'
 const SCREEN_TITLE_KEYS = {
   starting: 'installStarting',
   running: 'installingTitle',
+  queued: 'installQueued',
   cancelling: 'installCancelling',
   applying: 'installApplying',
   unconfirmed: 'installUnconfirmedTitle',
@@ -1469,6 +1470,9 @@ function InstallDialog({
   // Another registry is worth offering only for a failure the Host laid at the one it asked.
   const changeable = phase === 'failed' && !approvable && install.failure?.failedAt === 'registry' && install.confirmed === undefined
   const subject = install.subject
+  const queuedLine = install.phase === 'queued' && install.queued !== null
+    ? t('installQueuedPosition', { index: String(install.queued.index), ahead: String(install.queued.ahead) })
+    : null
   return (
     <Modal open={install.open} onClose={onClose} title={heading} headless className={css.installDialog as string}>
       <div className={css.wizard} data-install-phase={phase}>
@@ -1508,6 +1512,7 @@ function InstallDialog({
               ? <p className={css.wizardSub}>{t('installFailedEnabling')}</p>
               : null}
             {attemptLine === null ? null : <p className={css.wizardSub}>{attemptLine}</p>}
+            {queuedLine === null ? null : <p className={css.wizardSub}>{queuedLine}</p>}
             {uncertaintyText === null ? null : <p className={css.wizardSub} role="alert">{uncertaintyText}</p>}
             {phase === 'unknown' ? <p className={css.wizardSub}>{t('installUnknownDescription')}</p> : null}
           </div>
