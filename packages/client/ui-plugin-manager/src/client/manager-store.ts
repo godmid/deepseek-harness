@@ -239,7 +239,9 @@ export interface InstallState {
   readonly registryError: boolean
   /** The registries the Host asked for this install, in order, and how many it may ask; null before the run. */
   readonly attempts: { readonly registries: readonly Registry[]; readonly total: number } | null
-  readonly phase: 'idle' | 'checking' | 'starting' | 'running' | 'cancelling' | 'applying' | 'unconfirmed' | 'unknown' | 'done' | 'failed'
+  readonly phase: 'idle' | 'checking' | 'starting' | 'running' | 'queued' | 'cancelling' | 'applying' | 'unconfirmed' | 'unknown' | 'done' | 'failed'
+  /** Where the installation waits in the profile's install queue: its one-based position and how many are ahead; null once it runs. */
+  readonly queued: { readonly index: number; readonly ahead: number } | null
   /** Identifies this dialog's installation, including log and cancellation messages. */
   readonly requestId?: PluginInstallRequestId
   /** Why the spec was refused before installing; shown under the field. */
@@ -297,7 +299,7 @@ export interface InstallState {
  * @returns true while a Host result or a check for an active request is outstanding.
  */
 export function isInstallPending(phase: InstallState['phase']): boolean {
-  return phase === 'starting' || phase === 'running' || phase === 'cancelling' || phase === 'applying' || phase === 'unconfirmed'
+  return phase === 'starting' || phase === 'running' || phase === 'queued' || phase === 'cancelling' || phase === 'applying' || phase === 'unconfirmed'
 }
 
 /**
@@ -634,6 +636,7 @@ const IDLE_INSTALL: InstallState = {
   open: false, spec: '', registries: null, registry: OFFICIAL_REGISTRY, registryOpen: false, registryError: false, attempts: null,
   phase: 'idle', inputError: null, subject: null, runs: [], detailsOpen: false, logPath: null,
   installed: null, installedVersion: null, restartRequired: false, failure: null, approvedBuilds: [], enabling: false,
+  queued: null,
 }
 
 /** The dialog back at its spec: the run and its outcome forgotten, the spec and the registries kept. */
@@ -1048,8 +1051,14 @@ export class PluginManagerController {
       return
     }
     const attempt = progress.attempt
+    const position = progress.phase === 'queued' ? progress.position : undefined
     this.patchInstall({
-      phase: progress.phase === 'installing' ? 'running' : progress.phase,
+      phase: progress.phase === 'installing' ? 'running'
+        : progress.phase === 'queued' ? 'queued'
+          : progress.phase,
+      queued: progress.phase === 'queued'
+        ? position === undefined ? install.queued : { index: position.index, ahead: position.ahead }
+        : null,
       ...attempt === undefined
         ? {}
         : { attempts: { registries: [...install.attempts?.registries ?? [], attempt.registry], total: attempt.total } },
